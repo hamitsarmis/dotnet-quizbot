@@ -13,7 +13,10 @@ public sealed class QuestionContentTests
 
     /// <summary>Topics the bank is expected to cover; losing one entirely is almost certainly an editing mistake.</summary>
     private static readonly string[] ExpectedTopics =
-        ["async", "di", "gc", "aspnetcore", "data", "csharp", "testing", "distributed", "design", "azure"];
+    [
+        "async", "di", "gc", "aspnetcore", "data", "csharp", "testing", "distributed", "design", "azure",
+        "graphql", "schema-evolution", "mongodb", "architecture", "authorization", "operations", "behavioral", "exercise",
+    ];
 
     private static readonly string[] RequiredFields = ["id", "topic", "difficulty", "question", "answer"];
 
@@ -104,6 +107,32 @@ public sealed class QuestionContentTests
         Assert.Empty(tooLong);
     }
 
+    /// <summary>
+    /// Answers may span paragraphs and contain multi-line code. <c>MessageSplitter</c> cuts long messages at blank
+    /// lines and relies on a paragraph boundary never falling inside a tag, so a code span must not contain one;
+    /// an unmatched backtick would be shown literally instead of opening a span.
+    /// </summary>
+    [Fact]
+    public void CodeSpansAreClosedAndStayInsideOneParagraph()
+    {
+        var problems = new List<string>();
+        foreach (var (location, text) in AllRenderedTexts())
+        {
+            var parts = text.Split('`');
+            if (parts.Length % 2 == 0)
+            {
+                problems.Add($"{location}: unmatched backtick");
+            }
+
+            if (parts.Where((_, index) => index % 2 == 1).Any(code => code.Contains("\n\n", StringComparison.Ordinal)))
+            {
+                problems.Add($"{location}: blank line inside a code span");
+            }
+        }
+
+        Assert.Empty(problems);
+    }
+
     [Fact]
     public void EveryExpectedTopicHasAtLeastOneQuestion()
     {
@@ -140,6 +169,33 @@ public sealed class QuestionContentTests
         }
 
         return entries;
+    }
+
+    /// <summary>Every piece of text the formatter turns into Telegram HTML: question, answer and each follow-up.</summary>
+    private static List<(string Location, string Text)> AllRenderedTexts()
+    {
+        var texts = new List<(string, string)>();
+        foreach (var path in Directory.GetFiles(QuestionsDir, "*.json"))
+        {
+            using var document = JsonDocument.Parse(File.ReadAllText(path));
+            foreach (var element in document.RootElement.EnumerateArray())
+            {
+                var id = Text(element, "id");
+                texts.Add(($"{id}.question", Text(element, "question")));
+                texts.Add(($"{id}.answer", Text(element, "answer")));
+
+                if (element.TryGetProperty("followups", out var followups) && followups.ValueKind == JsonValueKind.Array)
+                {
+                    var index = 0;
+                    foreach (var followup in followups.EnumerateArray())
+                    {
+                        texts.Add(($"{id}.followups[{index++}]", followup.GetString() ?? ""));
+                    }
+                }
+            }
+        }
+
+        return texts;
     }
 
     private static string Text(JsonElement element, string property) =>

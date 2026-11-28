@@ -1,0 +1,158 @@
+[
+  {
+    "id": "gql-001",
+    "topic": "graphql",
+    "difficulty": "core",
+    "question": "What is the N+1 problem in GraphQL, and how does a DataLoader solve it? What must be true of the batch function?",
+    "answer": "Resolvers run per field per object, so a nested field on a list fires once for every item. For\n`{ bookings(first: 50) { nodes { id customer { name } } } }`\nthe server runs 1 query for the bookings and then 50 `customer` resolvers, each with its own `find` by id: 51 round trips.\n\nA DataLoader turns the 50 into 1. Each resolver calls `LoadAsync(customerId)` and gets a pending task; the executor collects the keys requested in the same execution step and calls your batch function once with all of them. It also caches per request, so a customer who appears on 30 bookings is fetched once.\n\n`public class CustomerByIdDataLoader(IMongoCollection<Customer> customers, IBatchScheduler scheduler, DataLoaderOptions options)\n    : BatchDataLoader<string, Customer>(scheduler, options)\n{\n    protected override async Task<IReadOnlyDictionary<string, Customer>> LoadBatchAsync(\n        IReadOnlyList<string> keys, CancellationToken ct)\n    {\n        var found = await customers.Find(Builders<Customer>.Filter.In(c => c.Id, keys)).ToListAsync(ct);\n        return found.ToDictionary(c => c.Id);\n    }\n}`\n\nWhat must be true of the batch function:\n- Results are matched to keys by key, never by position. `$in` returns documents in any order and silently omits missing ones.\n- A missing key yields null (or an error for that key), not a shifted list.\n- One round trip for the whole batch. A loop of single finds inside it defeats the purpose.\n- The result depends only on the key. Anything else that changes the answer (tenant, locale, an argument) must be part of the key.\n- The cache lives for one request. A loader shared across requests serves stale data and can leak one user's data to another.\n\nFor one-to-many (`customer.bookings`) use a grouped loader that returns a lookup from key to list.",
+    "followups": [
+      "Where does the permission check go when the load is batched?",
+      "What goes wrong if a DataLoader is registered as a singleton?"
+    ],
+    "tags": ["dataloader", "n-plus-one"]
+  },
+  {
+    "id": "gql-002",
+    "topic": "graphql",
+    "difficulty": "core",
+    "question": "Some teams write every type as `ObjectType<T>` with explicit field binding rather than exposing the C# class directly. Why would a team insist on that?",
+    "answer": "Because the schema is a public contract and the C# class is an internal model, and implicit binding welds the two together. With implicit binding every public property and method is a field, so ordinary refactoring changes the API:\n\n`public class User { public string Id { get; set; } public string Name { get; set; } }`\n\n- A colleague adds `public string PasswordResetToken { get; set; }` for an internal flow. Every client can now query it.\n- Someone renames `Name` to `DisplayName`. The field `name` disappears, and every released app that selects it gets its whole query rejected.\n- Someone changes `string` to `string?`. `String!` becomes `String` and generated mobile code that assumed non-null breaks.\n\nWith explicit binding nothing is exposed unless a line says so:\n\n`public class UserType : ObjectType<User>\n{\n    protected override void Configure(IObjectTypeDescriptor<User> d)\n    {\n        d.BindFieldsExplicitly();\n        d.Field(u => u.Id).ID();\n        d.Field(u => u.DisplayName).Name(\"name\").Type<NonNullType<StringType>>();\n    }\n}`\n\nHere the rename happened in C# and the contract did not move: the type class pins the field's name and nullability.\n\nWhat the team gains: every schema change is a visible diff in a type class, which is where reviewers and the CI schema check look; entities can carry internal fields safely; a field's name, type, deprecation and authorization sit in one place.\n\nThe cost is boilerplate and the occasional forgotten field. That is the cheap direction to fail in: a missing field is a five-minute fix, a leaked or broken one is permanent for released clients.\n\nIt can be made the default for all types: `ModifyOptions(o => o.DefaultBindingBehavior = BindingBehavior.Explicit)`.",
+    "followups": [
+      "What does implicit binding expose besides properties?",
+      "How would you find out whether any type in a large schema still binds implicitly?"
+    ],
+    "tags": ["schema-design", "binding"]
+  },
+  {
+    "id": "gql-003",
+    "topic": "graphql",
+    "difficulty": "core",
+    "question": "How should a mutation report a domain failure such as \"this booking slot is already taken\"? Compare top-level GraphQL errors with typed errors in the payload.",
+    "answer": "Top-level `errors` are for failures the client could not plan for: a bug, a timeout, an invalid document. They are untyped (a message plus free-form `extensions`), not part of the schema, and a client can only string-match on them. 'Slot already taken' is an expected outcome of the mutation, so model it as data in the payload:\n\n`type Mutation { bookSlot(input: BookSlotInput!): BookSlotPayload! }\ntype BookSlotPayload { booking: Booking  errors: [BookSlotError!] }\nunion BookSlotError = SlotAlreadyTakenError | SlotInPastError\ninterface Error { message: String! }\ntype SlotAlreadyTakenError implements Error { message: String!  slotId: ID!  nextFreeSlot: DateTime }`\n\nThe client handles it by type and gets data it can act on:\n\n`mutation { bookSlot(input: { slotId: \"U2xvdDo0Mg==\" }) {\n  booking { id }\n  errors { __typename ... on SlotAlreadyTakenError { nextFreeSlot } ... on Error { message } }\n} }`\n\nWhy this is better:\n- The possible failures are visible in the schema and in generated client types.\n- A failure carries fields (the next free slot), not just text.\n- Monitoring can tell business rejections from real errors.\n- Partial results keep working.\n\nIn HotChocolate the mutation conventions generate this shape: `AddMutationConventions()` plus `[Error(typeof(SlotAlreadyTakenException))]` on the resolver produce the input, the payload and the error union, and the handler simply throws the domain exception.\n\nTwo cautions. Adding a member to an error union later can surprise clients that switch exhaustively, so teach clients to always select `... on Error { message }` as the fallback. And do not push everything into the payload: authentication failures and unexpected exceptions stay top-level, with a stable `extensions.code`.",
+    "followups": [
+      "Should a malformed email address be a payload error or a top-level error?",
+      "How does a client tell 'no booking because of an error' from a null `booking` for another reason?"
+    ],
+    "tags": ["mutations", "errors", "payload"]
+  },
+  {
+    "id": "gql-004",
+    "topic": "graphql",
+    "difficulty": "core",
+    "question": "Offset paging versus cursor paging: when is each the right choice? What breaks with offset paging on a large, frequently changing collection?",
+    "answer": "Offset paging (`skip`/`take`) fits small or slow-changing sets and UIs that need 'jump to page 7' and a total count, such as an admin table of 300 venues. Cursor paging (`first`/`after`) fits large or fast-changing lists and infinite scroll, such as a feed of bookings.\n\nWhat breaks with offset on a large, changing collection:\n1. Shifting. The client loads items 1 to 20, then a new booking is inserted at the top. Page 2 (`skip: 20`) now starts with the old item 20 again: a duplicate. After a delete, an item is skipped instead and the user never sees it.\n2. Cost. `skip(100000).limit(20)` makes MongoDB walk and discard 100,000 index entries to return 20 documents. Latency grows with depth, and a crawler requesting deep pages becomes an accidental denial of service.\n\nKeyset (seek) paging fixes both: remember the sort key of the last item and ask for what comes after it.\n\n`db.bookings.find({ tenantId: T, $or: [\n    { createdAt: { $lt: lastCreatedAt } },\n    { createdAt: lastCreatedAt, _id: { $lt: lastId } } ] })\n  .sort({ createdAt: -1, _id: -1 }).limit(20)`\n\nwith index `{ tenantId: 1, createdAt: -1, _id: -1 }`. The ten-thousandth page costs the same as the first, and inserts above the cursor cannot shift it. The sort must end in a unique tie-breaker (`_id`), otherwise items with equal `createdAt` are lost at page boundaries.\n\nTrade-offs of cursors: no jumping to an arbitrary page, a total count is a separate and expensive query, and the cursor should be opaque (base64 of the sort keys) so you can change it later.\n\nOne trap: a Relay-style contract (`edges`, `pageInfo`, `after`) does not guarantee keyset underneath. A paging layer can encode a plain offset into the cursor, which gives the nice contract with the old cost. Check what your cursor contains.",
+    "followups": [
+      "How would you offer a total count without scanning the collection on every request?",
+      "What happens to a keyset cursor when the sort field of the last item changes between two pages?"
+    ],
+    "tags": ["paging", "cursor", "keyset"]
+  },
+  {
+    "id": "gql-005",
+    "topic": "graphql",
+    "difficulty": "core",
+    "question": "What does implementing the Relay `Node` interface give a client, and what does the server need to support it?",
+    "answer": "The contract is tiny:\n\n`interface Node { id: ID! }\ntype Query { node(id: ID!): Node  nodes(ids: [ID!]!): [Node]! }\ntype Booking implements Node { id: ID!  status: BookingStatus! }`\n\nWhat the client gets:\n- A globally unique id for every object, so a normalized cache (Relay, Apollo, a mobile store) can key everything by `id` and update every screen that shows the object.\n- Refetching any object without a dedicated query: `{ node(id: \"Qm9va2luZzo0Mg==\") { ... on Booking { status } } }`. Client frameworks build 'refresh this item' and pagination on it.\n- No need to know which root field an object came from.\n\nWhat the server must provide:\n- Ids that are unique across types and opaque. The usual encoding is base64 of type name plus internal id (`Booking:42`), and the server must decode an id back to a type and a key.\n- A node resolver per type that loads one object by id, ideally through a DataLoader so `nodes(ids:)` is one batch. In HotChocolate: `AddGlobalObjectIdentification()`, and on the type\n`d.ImplementsNode().IdField(b => b.Id).ResolveNode((ctx, id) => ctx.DataLoader<BookingByIdDataLoader>().LoadAsync(id, ctx.RequestAborted));`\n- Stable ids forever. Released clients have them cached, so the encoding and the type name are part of the contract.\n\nThe part people forget: `node(id:)` is a second door to every entity. If `booking(id:)` checks the tenant but the node resolver just loads by id, anyone can decode an id, change `Booking:42` to `Booking:43`, encode it again and read another tenant's booking. Opaque is not secret. The node resolver must go through the same query handler, with the same entity-level permission check, as the normal field.",
+    "followups": [
+      "Why should renaming the C# class `Booking` not change existing global ids?",
+      "How do you keep `nodes(ids:)` with 100 ids of mixed types efficient?"
+    ],
+    "tags": ["relay", "node", "global-id"]
+  },
+  {
+    "id": "gql-006",
+    "topic": "graphql",
+    "difficulty": "core",
+    "question": "A resolver needs the current user, a database call and a call to another service. Where does each piece of logic belong: the type, the resolver, or a query handler?",
+    "answer": "The type defines the contract, the resolver adapts, the handler decides.\n\n- Type class: field name, GraphQL type, nullability, description, deprecation, the coarse `Authorize` policy. No data access.\n- Resolver: a few lines. Take the parent and the arguments, take the current user, dispatch a query or call a DataLoader, return the result. No business rules, no direct collection access.\n- Query handler: the actual work. It reads MongoDB, makes the entity-level permission check (may this user see this booking in this tenant) and calls the other service through an interface.\n\nExample: `Booking.paymentStatus` needs the user, the booking and the payment service.\n\n`public Task<PaymentStatus?> GetPaymentStatusAsync(\n    [Parent] Booking booking, PaymentStatusByBookingDataLoader loader, CancellationToken ct)\n    => loader.LoadAsync(booking.Id, ct);`\n\nThe loader's batch function sends one `GetPaymentStatusesQuery(bookingIds, user)` to its handler. The handler keeps only the bookings the user may see and makes one batched call to the payment service.\n\nWhy this split:\n1. Resolvers run per item. Logic in a resolver on a list of 100 bookings is 100 database calls and 100 HTTP calls unless it goes through a loader.\n2. The same handler is reachable from REST, message consumers and other handlers. A permission check that lives only in the resolver protects one of those doors.\n3. Handlers can be tested without building a GraphQL request, and resolvers stay too trivial to need tests.\n4. The user is passed down as data. A handler that reaches into `IHttpContextAccessor` cannot run from a background job or a consumer.\n\nThe smell in review: a resolver that injects `IMongoCollection<T>` or `HttpClient` directly.",
+    "followups": [
+      "When is it acceptable for a resolver to compute something itself?",
+      "How does the handler get the current user when it is invoked from a message consumer?"
+    ],
+    "tags": ["resolvers", "layering", "handlers"]
+  },
+  {
+    "id": "gql-007",
+    "topic": "graphql",
+    "difficulty": "senior",
+    "question": "In a federated setup, each service publishes its own schema and a gateway composes them (for example HotChocolate Fusion or Apollo Federation). What new kinds of failure does composition introduce that a single schema does not have?",
+    "answer": "A single schema is checked by one compiler in one deploy. A composed schema is assembled from parts owned by different teams and released at different times, which adds failure modes of its own.\n\n1. Composition errors. Each subgraph is valid alone, but they disagree. Service A says `type User { id: ID!  email: String! }`; service B, contributing to the same type, says `email: EmailAddress`, or declares the enum `BookingStatus` with one value fewer. The composer fails and nobody can publish until both teams agree, or it merges into something neither intended.\n\n2. Breaking another team's consumers. Removing a field you own is safe for your service, but another subgraph may use it as a key, and a client query may span both. CI must check against the composed schema and real client operations, not only your own SDL.\n\n3. Deploy ordering. The gateway's schema and the running services change at different moments. Publish before the new instances are up and the gateway plans queries for fields that do not exist yet. Roll a service back and the gateway still advertises what the old version cannot serve.\n\n4. Cross-service entity resolution. `{ bookings(first: 100) { nodes { customer { name } } } }` becomes: fetch 100 bookings from service A, then resolve 100 customers in service B by key. Batched, that is one extra hop; unbatched, it is N+1 over the network. Latency is now the sum of hops.\n\n5. Partial failure. One subgraph is down: the response has data from the others, nulls where that service's fields were, and errors. A non-null field owned by the failing service nulls out its whole parent.\n\n6. Authorization seams. The gateway forwards identity, but each service must still enforce its own entity-level checks. A subgraph reachable inside the network without the gateway is an unprotected door.\n\nMitigations: composition and client-operation checks in every subgraph's CI, additive-only changes, publishing the schema after the deploy, entity resolvers backed by DataLoaders, nullable fields at service boundaries, per-subgraph timeouts, and tracing through the gateway.",
+    "followups": [
+      "Who owns a type that two services both need to add fields to?",
+      "How would you find the slow hop in a query plan that touches four services?"
+    ],
+    "tags": ["federation", "gateway", "composition"]
+  },
+  {
+    "id": "gql-008",
+    "topic": "graphql",
+    "difficulty": "senior",
+    "question": "How would you protect a public GraphQL endpoint from expensive or abusive queries?",
+    "answer": "One HTTP request can ask for an unbounded amount of work, so limiting the request count alone does not help. The classic abuse is a cycle with large pages:\n\n`{ venues(first: 1000) { nodes { bookings(first: 1000) { nodes {\n    venue { bookings(first: 1000) { nodes { id } } } } } } } }`\n\nThat is up to a billion nodes from a request of about a hundred bytes. Aliases multiply cost the same way: `a1: expensiveReport a2: expensiveReport` and so on, a hundred times in one document.\n\nLayers, strongest first:\n1. Persisted operations (trusted documents). First-party clients register their operations at build time and send only an id; the server rejects any document it does not know. For an API consumed by your own mobile apps this removes arbitrary queries completely, and it tells you exactly which fields each app version uses.\n2. Static limits before execution: a maximum depth (`AddMaxExecutionDepthRule(10)`), cost analysis that multiplies field weights by requested page sizes and rejects a document over budget, and limits on document size, aliases and batched operations.\n3. Paging limits: a `MaxPageSize` of 50 or 100 and no unbounded list field anywhere in the schema.\n4. Runtime limits: an execution timeout that really cancels work (pass the `CancellationToken` down to MongoDB), DataLoaders so nested fields cost one query each, and a concurrency limit per client.\n5. Rate limiting by client and by cost, not only by request count: 100 cheap queries and 100 maximum-cost queries are not the same load.\n6. Introspection restricted in production for untrusted callers.\n\nThen verify: log operation name, cost and duration; alert on rejected documents; and keep the abusive queries above as tests, so nobody raises `MaxPageSize` to 10,000 for one feature without it being noticed.",
+    "followups": [
+      "How does the answer change for a public API with third-party clients, where operations cannot be registered in advance?",
+      "How do you introduce a cost limit without breaking app versions that are already released?"
+    ],
+    "tags": ["security", "persisted-operations", "cost-analysis"]
+  },
+  {
+    "id": "schema-001",
+    "topic": "schema-evolution",
+    "difficulty": "core",
+    "question": "The API serves released mobile builds that cannot be patched, and the server validates each query document as a whole. Which of these are breaking changes for existing clients: adding a nullable field, adding a required argument, adding an optional argument with a default, making a nullable field non-null, making a non-null field nullable, adding an enum value, renaming a field?",
+    "answer": "Judge each change against a query already compiled into a released app, such as `{ booking(id: $id) { status price } }`. Two things can break it: the server rejects the document at validation, or the response no longer fits the code generated from the old schema.\n\n- Adding a nullable field: safe. Clients only receive what they select.\n- Adding a required argument, `booking(id: ID!, tenant: ID!)`: breaking. Old documents omit it, validation fails, and the whole document is rejected, not just that field.\n- Adding an optional argument with a default: safe, provided the default reproduces the old behaviour exactly.\n- Nullable to non-null on an output field, `price: Float` to `Float!`: safe for clients, because code that handled null still works. The risk is on the server: if the resolver ever fails, the null now propagates to the parent object.\n- Non-null to nullable on an output field, `price: Float!` to `Float`: breaking. The document still validates, but generated Swift or Kotlin types are non-optional, so the first null crashes or fails decoding. It breaks late and only for some data, which is worse.\n- Adding an enum value, `BookingStatus.WAITLISTED`: dangerous rather than strictly breaking. The server accepts old queries, but a client with an exhaustive switch or a strict decoder fails when it first receives the new value. Safe only if clients were generated with an unknown-value fallback.\n- Renaming a field: breaking. It is a removal plus an addition, and old documents fail validation.\n\nThe mirror rule for inputs: making an argument or input field non-null is breaking, making it nullable is safe. A new union member or interface implementation is dangerous in the same way as a new enum value.\n\nAnd one change no tool detects: the same type with a new meaning (a net price becomes gross) still breaks clients.",
+    "followups": [
+      "Why does one invalid field make the server reject the whole document instead of returning the rest?",
+      "How would you ship a new enum value when old clients have no unknown-value fallback?"
+    ],
+    "tags": ["breaking-changes", "nullability", "enums"]
+  },
+  {
+    "id": "schema-002",
+    "topic": "schema-evolution",
+    "difficulty": "core",
+    "question": "A field returns a `String` URL and you now need to return two URLs. Older app versions will keep sending the old query for years. What are your options?",
+    "answer": "Keep the old field exactly as it is and add next to it. The old query is compiled into apps that will run for years, so `imageUrl: String` must keep its name, type and meaning.\n\nOptions:\n1. A sibling field.\n`type Venue {\n  imageUrl: String @deprecated(reason: \"Use images\")\n  images: [Image!]!\n}\ntype Image { url: String!  kind: ImageKind!  width: Int  height: Int }`\nNew clients select `images`; the old field keeps resolving from the same data, for example the first image. An object type rather than `[String!]!` means the next requirement (alt text, a thumbnail) is one more additive field, not another migration.\n2. An optional argument with a default: `imageUrl(variant: ImageVariant = ORIGINAL): String`. Old queries pass nothing and get the old result. Good when it is one concept in two renditions, poor when the two URLs are different things.\n3. A second scalar field: `imageUrl` stays and `thumbnailUrl: String` is added. Simplest when there will only ever be two.\n\nWhat you cannot do:\n- `imageUrl: [String]`. The old document still validates, because a list of scalars needs no sub-selection, but the response now carries an array where the released app decodes a string: a crash on the venue screen.\n- `imageUrl: Image`. Validation now fails (a field of an object type must have a selection of subfields) and the server rejects the old client's entire document, including every unrelated field in it.\n- Keeping the name and changing the meaning, such as returning the thumbnail from `imageUrl`. No tool flags it and old screens show the wrong picture.\n\nTo finish: name the replacement in the deprecation reason, cover the old resolver with a test so nobody 'cleans it up', and track usage of `imageUrl` by app version to know when, if ever, it can go.",
+    "followups": [
+      "How do you keep the old field correct once the data model behind it has changed shape?",
+      "When would you introduce a whole new type, such as `VenueV2`, instead?"
+    ],
+    "tags": ["additive-change", "deprecation", "mobile-clients"]
+  },
+  {
+    "id": "schema-003",
+    "topic": "schema-evolution",
+    "difficulty": "core",
+    "question": "How do you retire a field safely when some clients are released mobile builds that cannot be updated?",
+    "answer": "Retiring is a process measured in app release cycles. The removal PR is its last and smallest step.\n\n1. Provide the replacement first, then deprecate with a reason that names it:\n`price: Float @deprecated(reason: \"Use totalPrice. Planned removal after 2027-06.\")`\nIn HotChocolate: `d.Field(b => b.Price).Deprecated(\"Use totalPrice.\")`. Deprecation changes nothing at runtime; it shows up in tooling and generated code.\n\n2. Measure real usage per client and version. For every operation record the client name and version (from a request header) and the fields it selects, or derive it from the persisted-operation registry: 'iOS 4.1 and 4.2 ship an operation that selects `Booking.price`'. Without this you are guessing.\n\n3. Read the numbers correctly. 'No calls in 7 days' is weak for mobile: someone who opens the app once a month still has the old build. Look at 30 to 90 days and at the share of installed versions.\n\n4. Remove the callers: migrate first-party clients, give partner teams a date, and stop new code from using the field (a lint on deprecated fields in client builds).\n\n5. Decide about the long tail. A released build cannot be patched, so either the field stays, or the app has a minimum-supported-version gate that forces those users to upgrade first. If neither is acceptable the field is permanent; make its resolver cheap.\n\n6. Remove it in its own PR. CI flags that as breaking, correctly; the approval carries the usage evidence. After the deploy watch validation errors by client version, and be ready to restore the field, which is a pure addition and therefore safe.\n\nExample: usage of `Booking.price` falls to 0.4% of requests, all from Android 3.x, which drops below the forced-upgrade floor next month. Schedule the removal for the release after that.",
+    "followups": [
+      "The field is expensive to compute and cannot be removed yet. What are your options?",
+      "How do you measure field usage when clients send ad-hoc queries without a version header?"
+    ],
+    "tags": ["deprecation", "field-usage", "mobile-clients"]
+  },
+  {
+    "id": "schema-004",
+    "topic": "schema-evolution",
+    "difficulty": "core",
+    "question": "CI says your pull request has a breaking schema change and you believe it is intentional. What do you do before asking for it to be allowed?",
+    "answer": "Treat the red check as a question that needs evidence, not an obstacle that needs a label.\n\n1. Read exactly what was flagged. 'Field `Venue.legacyRating` removed' is different from 'argument `first` on `bookings` became required'. Sometimes the tool has found a break you did not intend, such as a C# nullability change that turned `String!` into `String`.\n\n2. Find out who uses it: field-usage data by client and version, the persisted operations of every released app build, a search of the client repositories. Remember consumers that are not apps: partner integrations, internal tools, other services, saved reports.\n\n3. Ask the owning client teams a concrete question: 'Android 5.2 and later do not select this; do you still support anything older?' Their answer, not your belief, is what makes the change intentional.\n\n4. Look for a non-breaking shape first. Almost every break has one: add the new field and deprecate the old, add an optional argument with a default, keep the old field returning a sensible constant.\n\n5. If it really must break: put the evidence into the PR (usage numbers, affected versions, who agreed), use the narrowest override the pipeline offers, one that approves this specific change rather than switching the check off, and plan the release order with the gateway.\n\nExample: you want to delete `User.fax`. Zero selections in 90 days, no persisted operation references it, and iOS and Android confirm. That is an approval with three lines of evidence.\n\nCounter-example: `Booking.price` is selected by 6% of requests, from an app version still in the stores. Calling it intentional does not make it safe; the right PR is a deprecation, not a removal.\n\nThe habit to show: you would rather prove the break is harmless than be allowed to make it.",
+    "followups": [
+      "The override label exists and people use it routinely. What is wrong with that, and how would you fix the process?",
+      "What evidence would you accept for a field used only by an internal admin tool?"
+    ],
+    "tags": ["ci", "breaking-changes", "process"]
+  },
+  {
+    "id": "schema-005",
+    "topic": "schema-evolution",
+    "difficulty": "senior",
+    "question": "Suppose the schema is published to a gateway separately from deploying the service, and takes effect immediately. What can go wrong with that ordering and how do you sequence a release?",
+    "answer": "The gateway's view of the schema and the code that is actually running change at two different moments. In between, one side promises something the other cannot do.\n\n- Publish before deploy, adding a field: the gateway accepts `{ booking { cancellationPolicy } }` and routes it to instances that have never heard of the field. Requests fail until the rollout finishes, and during a rolling deploy they fail on some instances and succeed on others, which is hard to diagnose.\n- Deploy before publish, removing a field: the new instances no longer serve `Booking.legacyPrice`, but the gateway still advertises and plans it. The same failure in the opposite direction.\n- Rollback: you published, the deploy went bad, you roll the service back. The gateway now advertises fields the restored version does not have. A schema that takes effect immediately has no automatic rollback of its own.\n\nSequencing rules:\n1. Additions: deploy the service, wait until every instance runs the new version, then publish. An unpublished field is invisible and harmless.\n2. Removals: the reverse. Stop client usage, publish the schema without the field, then deploy the code that drops it.\n3. Never put an addition and a removal into one release; no order is safe for both. A rename is therefore three releases: add the new field, migrate the clients, remove the old one.\n4. Keep every release additive and roll forward. If a service must be rolled back, republishing the previous schema is part of the runbook, and for additions it comes first.\n5. Automate it: the pipeline publishes only after the deployment reports all instances healthy, and it runs composition and client-operation checks against the currently published schema before deploying anything.\n\nThe idea is the expand-and-contract used for database changes: the contract may only promise what every running instance can already deliver.",
+    "followups": [
+      "How does a rolling deploy, with old and new instances side by side, change the answer?",
+      "Where in the pipeline would you put the publish step, and what does it wait for?"
+    ],
+    "tags": ["gateway", "release-ordering", "expand-contract"]
+  }
+]

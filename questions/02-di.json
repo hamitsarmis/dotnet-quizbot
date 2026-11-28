@@ -108,5 +108,17 @@
       "What is the cost of `ValidateOnBuild` in a service with hundreds of registrations?"
     ],
     "tags": ["validation", "testing", "composition-root"]
+  },
+  {
+    "id": "di-010",
+    "topic": "di",
+    "difficulty": "core",
+    "question": "Explain the DI lifetimes. What goes wrong if a singleton takes a scoped dependency, and how does that show up in a GraphQL request that resolves fields in parallel?",
+    "answer": "Transient: a new instance per resolution. Scoped: one per scope, which in ASP.NET Core means per HTTP request. Singleton: one per container, for the life of the process.\n\nA singleton that takes a scoped service in its constructor captures it forever (a captive dependency). Example: `AddSingleton<PriceCache>()` where `PriceCache(ICurrentUser user)` and `ICurrentUser` is scoped. The cache keeps the first caller's user and evaluates every later request with someone else's identity. With `ValidateScopes` on, the container throws 'Cannot consume scoped service from singleton' instead; it is on by default only in Development, so turn it on everywhere.\n\nGraphQL adds a quieter version of the same sharing problem. HotChocolate resolves the fields of a query in parallel (mutation root fields run one after another), so one request-scoped instance can be used by several resolvers at the same moment:\n\n`{ bookings { nodes { id } }  venues { nodes { id } }  me { name } }`\n\nIf all three resolvers use one scoped service that is not thread-safe (a unit of work, a `Dictionary`-based request cache, an EF `DbContext`), you get rare corrupted state or 'A second operation was started on this context instance'. It passes every single-field test and fails under real queries.\n\nFixes:\n- Make request-wide services thread-safe or immutable. `IMongoClient` and `IMongoCollection<T>` already are.\n- Give a non-thread-safe service a scope per resolver. HotChocolate 14 and later do this for query resolvers by default; older versions need a factory or an explicit attribute.\n- Mark the resolver serial.\n- For a singleton that needs scoped work, inject `IServiceScopeFactory` and create a scope per operation.",
+    "followups": [
+      "Why are mutation root fields executed serially while query fields are not?",
+      "How would you find out which of your scoped services are not thread-safe?"
+    ],
+    "tags": ["lifetimes", "captive-dependency", "graphql"]
   }
 ]

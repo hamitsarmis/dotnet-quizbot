@@ -72,6 +72,18 @@
     "tags": ["language-features", "csharp-14"]
   },
   {
+    "id": "cs-007",
+    "topic": "csharp",
+    "difficulty": "core",
+    "question": "A codebase has nullable reference types enabled in some files (`#nullable enable`) and off in the rest. How do you write new code next to old code in that situation?",
+    "answer": "Put `#nullable enable` at the top of every new file, and treat everything that comes from an un-annotated file as possibly null, because the compiler will not tell you. Types declared in a disabled context are null-oblivious: dereferencing them gives no warning at all.\n\nOld file, nullable off:\n`public class LegacyUserStore { public User Find(string id) { ... return null; } }`\n\nNew file, nullable on:\n`var user = store.Find(id);\nvar name = user.Name;   // no warning, NullReferenceException at runtime`\n\nSo give the value an honest type once, at the boundary:\n`User? user = store.Find(id);\nif (user is null) return NotFound();`\n\nThe same goes for documents read from MongoDB: a non-nullable `string Name` is a claim, not a guarantee, when the field is missing in an old document.\n\nWhat not to do: flip `<Nullable>enable</Nullable>` for the whole project inside a feature PR. With warnings as errors that produces hundreds of errors, and the usual way out is spraying `!`, which silences the compiler without fixing a single null.\n\nMigrate old files separately, a file or a folder at a time. `#nullable enable annotations` lets a file publish annotations for its callers before its own warnings are cleaned up. In new code prefer `required` or a constructor over `= null!`, and keep `!` for cases you can justify in a comment.",
+    "followups": [
+      "What is the difference between the `annotations` and `warnings` nullable contexts?",
+      "A property is declared `string Name` but old MongoDB documents lack the field. What do you get at runtime?"
+    ],
+    "tags": ["nullable", "legacy"]
+  },
+  {
     "id": "test-001",
     "topic": "testing",
     "difficulty": "senior",
@@ -106,5 +118,65 @@
       "When is verifying a call the right assertion?"
     ],
     "tags": ["mocks", "fakes"]
+  },
+  {
+    "id": "test-004",
+    "topic": "testing",
+    "difficulty": "core",
+    "question": "Some teams run integration tests against a real MongoDB container rather than mocks. What does that buy you and what does it cost?",
+    "answer": "It buys tests that exercise the place where MongoDB bugs actually live: the translation between your C# and the server.\n\nBugs a real database catches and a mock cannot:\n- Serialization. A `DateTime` is stored with millisecond precision, so a value saved with ticks comes back different. An enum is stored as a number unless configured as a string. A renamed property changes the stored element name.\n- Query translation. `Find(u => u.Name.ToLower() == name)`, or a custom method inside a filter, may throw 'expression not supported' only when it runs, or translate into something no index can serve.\n- Operators and paths. A typo in a string path such as `lines.$[l].statsu` silently creates a new field. Array filters, `$elemMatch` and positional updates either do what you think or do not.\n- Database rules: unique indexes and duplicate-key errors, conditional updates under concurrency, transactions.\n\nA mocked `IMongoCollection<T>` verifies that you called `UpdateOneAsync` with some arguments. It says nothing about whether the server would do what you meant, and mocking `IFindFluent` and cursors is painful enough to distort the code under test.\n\nWhat it costs:\n- Time. A container takes seconds to start and every test does real I/O. Start one container per test run in a shared fixture, not one per test.\n- Infrastructure. Docker on every developer machine and CI agent, image pulls, and now and then a port or resource problem unrelated to your code.\n- Isolation. Tests share a server, so they need separate databases or unique data and must not depend on order.\n- Topology. Transactions and change streams need a replica set, and the container has to be started that way.\n- Blind spots that remain. Failover, timeouts and network errors are hard to provoke on a healthy local container; cover those with fault injection at the driver boundary.\n\nA sensible split: pure rules as fast unit tests without any database; everything that builds a filter, an update or an index as an integration test against the container (Testcontainers makes the setup a few lines); no mocks of the driver. Keep the integration suite fast enough to run before every push, or people stop running it.",
+    "followups": [
+      "How do you keep a container-based suite within a few minutes as it grows?",
+      "Which MongoDB behaviours still differ between the test container and production?"
+    ],
+    "tags": ["integration-tests", "testcontainers", "mongodb"]
+  },
+  {
+    "id": "test-005",
+    "topic": "testing",
+    "difficulty": "core",
+    "question": "How do you keep integration tests independent when they share one database?",
+    "answer": "Give every test its own slice of the data and never assert on anything outside it.\n\nThree levels of isolation, cheapest first:\n\n1. Unique data per test. Each test creates its own tenant with a fresh id, and everything it needs under it:\n`var tenant = await Seed.TenantAsync();          // a new Guid every time\nvar booking = await Seed.BookingAsync(tenant);`\nProduction queries are tenant-scoped anyway, so tests cannot see each other's data even when they run in parallel on the same collections. It also keeps testing that the tenant scoping works.\n\n2. A database per test class. MongoDB creates databases lazily and cheaply:\n`var db = client.GetDatabase($\"test_{Guid.NewGuid():N}\");`\ncreated in the class fixture and dropped on dispose. Stronger isolation, at the price of creating the indexes again for each database. Run the same index bootstrap code as production, so index-dependent behaviour such as unique constraints is real.\n\n3. A database per test: the strongest and slowest, rarely needed.\n\nRules that matter more than the level you choose:\n- Each test arranges everything it needs. No test relies on data left by another or on running first or last. xUnit promises no order and runs test classes in parallel.\n- Assert inside your slice. `Assert.Equal(3, await bookings.CountDocumentsAsync(_ => true))` breaks as soon as another test inserts; count by your own tenant id.\n- No fixed ids or names such as `\"booking-1\"` or `\"test@example.com\"`. They collide the day two tests use the same one, especially under unique indexes.\n- Do not depend on cleanup for correctness. Cleanup that fails halfway poisons the next run; fresh ids or a fresh database need none.\n- Keep shared mutable things out of fixtures: a static current user, a cache reused between tests. Time comes from an injected `TimeProvider`.\n- A query without a sort has no guaranteed order. A test that asserts on 'the first result' is a flaky test in waiting.\n\nA quick check of independence: run the suite in random order, and run single tests alone. Anything that fails in either mode has a hidden dependency.",
+    "followups": [
+      "Why is cleanup in `Dispose` a weaker guarantee than unique data?",
+      "A test needs a collection with a unique index to be empty at the start. How do you isolate that?"
+    ],
+    "tags": ["integration-tests", "isolation", "parallelism"]
+  },
+  {
+    "id": "test-006",
+    "topic": "testing",
+    "difficulty": "core",
+    "question": "What would you unit test and what would you integration test for a new mutation that creates a booking which must not overlap existing ones?",
+    "answer": "Split by where each kind of bug can live.\n\nUnit tests: the pure rules, with no database and no clock.\n`static bool Overlaps(DateTimeOffset aStart, DateTimeOffset aEnd, DateTimeOffset bStart, DateTimeOffset bEnd)\n    => aStart < bEnd && bStart < aEnd;`\nThe value is in a table of cases: identical ranges, one inside the other, partial overlap on each side, and the boundary: 10:00 to 11:00 next to 11:00 to 12:00 must NOT overlap (half-open intervals). Add validation: end after start, not in the past (through `TimeProvider`), maximum duration. These run in milliseconds and pin down what 'overlap' means.\n\nIntegration tests: everything that needs the real stack.\n- Persistence. The booking round-trips, and the overlap query finds what the rule says it should: `Find(b => b.ResourceId == id && b.Start < newEnd && b.End > newStart)` against real documents, boundary case included, because an off-by-one in the filter is a different bug from one in the C# rule.\n- Concurrency, the test people forget. Fire 20 simultaneous mutations for the same slot and assert that exactly one succeeds and 19 get the typed error. A check-then-insert implementation passes every sequential test and fails this one, because both requests run the overlap query before either inserts.\n- Permissions. A user from another tenant cannot book, and nothing is written.\n- The GraphQL contract. The mutation returns its payload, an overlap comes back as `SlotAlreadyTakenError` in `errors` rather than as a top-level error, and the schema change is purely additive.\n\nThe concurrency test usually changes the design, which is the point of writing it. MongoDB has no exclusion constraint, so 'must not overlap' needs a guard the database can enforce:\n- fixed slots with a unique index on `{ resourceId, slotStart }`, so the second insert fails with a duplicate key; or\n- a conditional update on one document per resource and day that holds the taken ranges, so the write itself is the check; or\n- a transaction that also updates a per-resource version document, forcing concurrent bookings to conflict.\n\nSo the requirement has two halves: the rule, proven by unit tests, and its enforcement under concurrent requests, proven by an integration test. Testing only the first half is testing the easy one.",
+    "followups": [
+      "Why does an overlap check followed by an insert fail under concurrency although both steps are correct?",
+      "How do you make the 20-parallel-requests test deterministic rather than lucky?"
+    ],
+    "tags": ["test-strategy", "concurrency", "booking"]
+  },
+  {
+    "id": "test-007",
+    "topic": "testing",
+    "difficulty": "core",
+    "question": "A schema snapshot test is designed to fail only when something is removed, not when something is added. Why design it that way?",
+    "answer": "Because a test should fail only when somebody needs to act, and for a public schema that means a change that can hurt an existing client.\n\nWhat a full-equality snapshot does in a busy repository:\n- Every feature PR that adds a field fails it. The fix is always 'regenerate the snapshot', so people learn to do that without reading the diff. On the day the regenerated file also contains a removed field, it is approved by the same reflex.\n- Every open PR that touches the schema edits the same generated file, so they conflict with each other on merge, and the conflicts are resolved by regenerating, again unread.\n- The signal drowns: a hundred failures that mean 'you added something' for one that means 'you broke the mobile app'.\n\nA removal-only check keeps the failure meaningful. Baseline:\n`type Booking { id: ID!  price: Float!  status: BookingStatus! }`\nA PR that adds `totalPrice: Money` passes with no ceremony. A PR that renames `price` to `amount` fails with 'Booking.price was removed', and that failure is always worth a conversation.\n\nHow it is built: compare the PR's schema with a baseline (the last published schema, or a committed file that only ever grows) and require every type, field, argument and enum value of the baseline to still exist with a compatible type.\n\n'Only when something is removed' is shorthand. A correct check also fails on changes that break clients without removing a name:\n- a new required argument, or an optional one made required;\n- an output field going from non-null to nullable, or changing its type;\n- an input field or argument becoming non-null.\nIt should at least warn about the dangerous additions: a new enum value or union member.\n\nWhat the design gives up, and how to get it back: additions are no longer reviewed through the snapshot, so post the schema diff as a non-blocking comment on the PR for the API owners. And an accidental addition, such as an internal field exposed by mistake, passes; preventing that is the job of explicit field binding.\n\nThe general lesson is about test design: a check that fails on every change gets silenced by habit, and a silenced check protects nothing.",
+    "followups": [
+      "An internal field was exposed by accident and released apps may already select it. What now?",
+      "How does the check learn about a break that was approved on purpose?"
+    ],
+    "tags": ["schema-snapshot", "ci", "breaking-changes"]
+  },
+  {
+    "id": "test-008",
+    "topic": "testing",
+    "difficulty": "core",
+    "question": "A test passes locally and fails in CI one run in ten. How do you approach it?",
+    "answer": "One in ten means there is a real race or dependency. The job is to make it happen on demand and then remove the cause.\n\n1. Collect before guessing. From several failed runs: the exact assertion, the timing, which tests ran alongside, the agent, the time of day. 'Always fails when it runs next to OrderTests' or 'only just after midnight UTC' is half the diagnosis.\n\n2. Reproduce in a loop:\n`for i in $(seq 1 200); do dotnet test --filter \"FullyQualifiedName~BookingReminderTests\" || break; done`\nIf it never fails, make your machine look like CI: fewer cores (`docker run --cpus=1`), the whole suite in parallel rather than one class, CI's time zone and culture (`TZ=UTC`), a cold container.\n\n3. Match the symptom to the usual causes.\n- Time. A real clock, `Task.Delay(100)` used as 'wait until done', date arithmetic that crosses midnight or a DST change, CI in UTC and your laptop in Istanbul.\n- Ordering. A `Find` without a sort asserted as if it had one; a test that needs data another test happened to create.\n- Shared state. A static field, a shared collection counted with `CountDocuments(_ => true)`, a fixed port, a cache reused between tests.\n- Unfinished async work. The code publishes an event or starts a task, and the test asserts before the handler ran. Fast machine: passes. Loaded agent: fails.\n- Resources. A container that is not ready yet, a connection pool or thread pool exhausted on a two-core agent.\n\n4. Fix the cause. Inject `TimeProvider` and advance a fake clock; wait on a signal (a `TaskCompletionSource`, or polling a condition with a timeout) instead of sleeping; give the test its own data; add the missing sort.\n\n5. Prove it: the same loop, 500 green runs, and say so in the PR.\n\nWhy not a retry attribute: it turns a visible 10% failure into an invisible one and leaves the cause in place. And the cause is not always in the test. A handler that sometimes has not finished when the response is sent is a production race that this test found for free.\n\nIf it cannot be fixed today, quarantine it openly, skipped with a ticket and an owner, rather than leaving it red one run in ten. A suite that fails at random teaches everyone to press re-run, and then it stops catching real failures too.",
+    "followups": [
+      "The loop passes 1,000 times locally and CI still fails. What next?",
+      "How do you tell whether the race is in the test or in the production code?"
+    ],
+    "tags": ["flaky", "ci", "determinism"]
   }
 ]

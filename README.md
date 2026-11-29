@@ -35,7 +35,7 @@ It sends a random question a few times a day inside a local time window, reveals
 
 **`Persistence/`** — `QuizDbContext`, entities and migrations. Migrations are applied at startup by `StartupInitializer`.
 
-**`tests/QuizBot.Tests`** — xUnit, 282 tests, with `FakeTimeProvider`, a seeded `Random` and a fake messenger. They also validate every file in `questions/`.
+**`tests/QuizBot.Tests`** — xUnit, 288 tests, with `FakeTimeProvider`, a seeded `Random` and a fake messenger. They also validate every file in `questions/`.
 
 ## Quick start
 
@@ -52,7 +52,7 @@ docker compose logs -f quizbot
 The build runs the whole test suite; a failing test (including a malformed question file) fails the build. On startup the log shows the resolved time zone, local time, today's slot times and the number of active questions:
 
 ```
-QuizBot started. Time zone Europe/Istanbul, local time 2026-11-05 13:26 +03:00, today's slots: 09:12 (skipped), 13:40, 16:06, 21:44; 67 active questions; Workstation GC
+QuizBot started. Time zone Europe/Istanbul, local time 2026-11-05 13:26 +03:00, today's slots: 09:12 (skipped), 13:40, 16:06, 21:44; 125 active questions; Workstation GC
 ```
 
 Send `/start` to the bot. It answers with today's remaining slots and the command list.
@@ -141,6 +141,7 @@ Rules, checked at startup and by the tests:
 - `difficulty` is `core`, `senior` or `deep`.
 - `id`, `topic`, `difficulty`, `question` and `answer` are required; `answer` is at most 3500 characters.
 - Text is plain: HTML is escaped, and only backtick spans become code.
+- Line breaks are kept, so a longer answer can use paragraphs, lists and multi-line code spans. Close every backtick, and put no blank line inside a code span.
 
 To apply edits, restart. `./questions` is mounted into the container, so no rebuild is needed:
 

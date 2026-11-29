@@ -148,5 +148,29 @@
       "How do you test that a fire-and-forget helper actually logs the exception?"
     ],
     "tags": ["unobserved-exceptions", "fire-and-forget", "backgroundservice"]
+  },
+  {
+    "id": "async-013",
+    "topic": "async",
+    "difficulty": "core",
+    "question": "A handler starts ten independent database updates and awaits them with `Task.WhenAll`. What happens if the third one throws? What state is the data in?",
+    "answer": "Nothing is cancelled and nothing is rolled back. All ten updates were started when the tasks were created; `WhenAll` only waits. The other nine run to completion (or fail on their own) and only then does the `await` throw. The data is partially updated: typically nine documents changed, one not, and the caller sees a failure.\n\n`var tasks = ids.Select(id => bookings.UpdateOneAsync(b => b.Id == id,\n    Builders<Booking>.Update.Set(b => b.Status, \"Confirmed\"), cancellationToken: ct)).ToList();\nvar all = Task.WhenAll(tasks);\ntry { await all; }\ncatch { foreach (var ex in all.Exception!.InnerExceptions) log.LogError(ex, \"Update failed\"); }`\n\n`await` rethrows only the first exception in task order. `all.Exception` is an `AggregateException` with every failure, and each task's `Status` tells you which ids succeeded.\n\nWhat to do depends on the requirement:\n- Partial success is acceptable: make each update idempotent (set a state, do not increment) so the whole handler can be retried, and report which ids failed.\n- All or nothing: the updates need a transaction (replica set required) or a model where one document carries the change.\n- It is really one logical update: use one `UpdateMany` or `BulkWriteAsync` instead of ten round trips. An unordered bulk write is still not atomic, but it reports every failed item in one `MongoBulkWriteException`.",
+    "followups": [
+      "How would you stop the remaining updates as soon as one fails, and what does that not guarantee?",
+      "What changes if the lambda throws synchronously before it returns a task?"
+    ],
+    "tags": ["whenall", "partial-failure", "mongodb"]
+  },
+  {
+    "id": "async-014",
+    "topic": "async",
+    "difficulty": "core",
+    "question": "When does `ConfigureAwait(false)` matter in ASP.NET Core? If a codebase uses it inconsistently, what would you do in new code?",
+    "answer": "In ASP.NET Core application code it does not matter for correctness. There is no `SynchronizationContext`, so a continuation resumes on a thread-pool thread either way. Inside a controller, resolver or handler these two lines behave the same:\n\n`var user = await users.FindAsync(id, ct);\nvar user = await users.FindAsync(id, ct).ConfigureAwait(false);`\n\nIt matters where a context can exist: a shared library that may also be loaded by WPF, WinForms, MAUI, Blazor Server or classic ASP.NET. There, a missing `ConfigureAwait(false)` plus a caller blocking on `.Result` is the classic deadlock.\n\nIn an inconsistent codebase:\n- Follow the convention of the project you are editing, and of the file if the project has none.\n- New application code: leave it out. Code in a shared package: keep it, enforced by analyzer CA2007 in that project's `.editorconfig`, so the rule is written down instead of argued in reviews.\n- Do not add or strip it across old files in a feature PR. The diff is pure noise, changes nothing at runtime, and hides the lines that matter.\n\nWhat does deserve a review comment is `.Result`, `.Wait()` and `GetAwaiter().GetResult()`. Without a context they no longer deadlock, but they block pool threads and lead to starvation under load.",
+    "followups": [
+      "Why does blocking on `.Result` not deadlock in ASP.NET Core, and why is it still a problem?",
+      "How would you enforce the convention per project instead of per reviewer?"
+    ],
+    "tags": ["configureawait", "conventions"]
   }
 ]

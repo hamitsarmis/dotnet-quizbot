@@ -1,0 +1,98 @@
+[
+  {
+    "id": "beh-001",
+    "topic": "behavioral",
+    "difficulty": "core",
+    "question": "Tell me about the largest codebase you have worked in. How did you find your way around in the first month?",
+    "answer": "There is no single right story, but a strong answer has a shape: one sentence of scale, three concrete habits, one result. The example only shows the level of detail; tell your own.\n\nScale: 'A 12-year-old .NET monolith, about 1.5 million lines in 60 projects, behind a mobile app and a web admin.'\n\nHabits: 'First I traced one request end to end in the debugger: the `bookings` GraphQL field, its resolver, the query handler, the MongoDB filter it produced. That one trace taught me the layering faster than any diagram. Second, I read the tests of the feature closest to my first ticket, because tests show how the code is meant to be called. Third, I kept a glossary of domain words (what exactly is a slot, a tenant, a provider) and had a domain person correct it, because my early mistakes were vocabulary, not code.'\n\nResult: 'My first PR, in week one, was a small bug fix on that same request path. By week four I shipped a new field without a reviewer having to explain the conventions.'\n\nAvoid 'I read the docs' (passive) and 'I read the whole codebase' (not believable). Say how you decided what NOT to read, and name one thing you got wrong and how you found out.",
+    "followups": [
+      "What did you get wrong in that first month, and how did you find out?",
+      "How do you tell current conventions from legacy ones in a codebase that size?"
+    ],
+    "tags": ["onboarding", "legacy"]
+  },
+  {
+    "id": "beh-002",
+    "topic": "behavioral",
+    "difficulty": "core",
+    "question": "Describe a change you shipped that broke a client. What happened and what did you change afterwards?",
+    "answer": "Structure: what broke, how you found out, the immediate fix, the root cause as a mechanism, and the guard that exists now. Use a real incident of your own; this example shows the level of detail.\n\n'I changed `Booking.price: Float!` from a net to a gross amount because the web team asked for it. The type did not change, so the CI schema check stayed green. The released Android build added tax on top and showed customers totals 20% too high. Support tickets told us two hours later; I reverted the resolver within the hour.\n\nRoot cause: I treated \"the type is unchanged\" as \"the contract is unchanged\". The meaning of a field is part of the contract, and we had no way to see which clients read it.\n\nAfterwards: the gross amount became a new field, `grossPrice`, and `price` went back to its old meaning. We started recording field usage by client name and version. The PR template got one question: does this change what an existing field means?'\n\nWhat makes it a good answer:\n- 'I', not 'we' or 'the team', for the mistake.\n- A root cause that is a mechanism ('nothing showed us who used the field'), not 'human error' or 'I should have been more careful'.\n- A guard that is concrete and still exists: a check, a test, a metric, a question in a template.\n- No blaming the client for depending on the field.",
+    "followups": [
+      "How did you find out which clients were affected, and how long did that take?",
+      "What would have caught this before the deploy?"
+    ],
+    "tags": ["incident", "ownership", "api-contract"]
+  },
+  {
+    "id": "beh-003",
+    "topic": "behavioral",
+    "difficulty": "core",
+    "question": "Which parts of this stack have you used in production, and which would be new to you? (ASP.NET Core, a HotChocolate GraphQL API, MongoDB through the driver with no ORM, CQRS-style handlers, Redis, a message bus, SignalR.)",
+    "answer": "The question tests honesty and self-knowledge; nobody expects a full house. Go through the stack in three buckets: used in production, used outside production, new. HotChocolate and MongoDB without an ORM matter most for this role, so be most precise there.\n\nThe shape, with placeholder facts to replace with your own:\n\n'ASP.NET Core, Redis and a message bus: several years in production, including on-call. Command and query handlers: yes, through a mediator. GraphQL: I have consumed GraphQL APIs and built a small HotChocolate service, but I have never evolved a public schema for clients I cannot update, so deprecation discipline and DataLoaders at scale are where I expect to learn. MongoDB: small projects only; my production data work was SQL through EF Core. Index design and reading query plans transfer. Modelling documents, writing filters and updates by hand with `Builders<T>`, and living without joins or cross-document transactions by default are new.'\n\nFor each gap say what transfers and how you would close it in the first weeks, for example: build one feature end to end with a DataLoader and run `explain` on its query.\n\nNever bluff a gap. Follow-ups on array updates or schema nullability expose it within two minutes, and a bluff costs far more than the gap.",
+    "followups": [
+      "Which of those gaps would slow you down most in the first month, and what would you do about it?",
+      "What did you last learn from scratch for a job, and how did you go about it?"
+    ],
+    "tags": ["self-assessment", "stack"]
+  },
+  {
+    "id": "ops-001",
+    "topic": "operations",
+    "difficulty": "core",
+    "question": "A project has `TreatWarningsAsErrors` on and CI restores in locked mode from `packages.lock.json`. You add a NuGet package and CI fails on restore. Why, and what do you do?",
+    "answer": "Locked mode means: restore exactly what the lock file says, and fail if the project's dependencies no longer match it. Adding a package changes the dependency graph, the committed `packages.lock.json` is stale, and `dotnet restore --locked-mode` stops with NU1004 (the lock file is inconsistent with the project dependencies). That is the feature working: CI refuses to resolve versions nobody reviewed.\n\nFix: regenerate the lock file locally and commit it with the change.\n`dotnet restore --force-evaluate\ngit add \"**/packages.lock.json\"`\n\nThen read the lock-file diff like code. It lists every transitive package the new dependency pulled in or upgraded, which is the real cost of the change.\n\nTwo related failures to rule out:\n1. Central package management. With `Directory.Packages.props` the version lives there, `<PackageVersion Include=\"Polly\" Version=\"8.5.0\" />`, and the project file has `<PackageReference Include=\"Polly\" />` without a version. A `Version` attribute in the csproj fails with NU1008.\n2. Warnings as errors covers NuGet warnings too. If the new package brings a dependency with a known vulnerability (NU1901 to NU1904), restore fails even with a correct lock file. Fix the cause with a newer version or a central pin of the transitive package; do not add the code to `NoWarn`.\n\nDo not 'fix' it by removing locked mode from CI or deleting the lock file. That trades a clear error for builds that differ from one run to the next.",
+    "followups": [
+      "What does the lock file protect you from that an exact version in the project file does not?",
+      "How do you pin a transitive package centrally?"
+    ],
+    "tags": ["nuget", "lock-file", "ci"]
+  },
+  {
+    "id": "ops-002",
+    "topic": "operations",
+    "difficulty": "core",
+    "question": "How do you find out why one GraphQL request was slow in production?",
+    "answer": "HTTP-level monitoring is nearly blind here: every request is `POST /graphql` returning 200. You need the operation and what happened inside it.\n\n1. Identify the request. Use its trace id (returned in a response header or reported by the client) or search by operation name, user and time. Operation name and document hash must be dimensions on every log line, metric and span.\n\n2. Open the distributed trace. With OpenTelemetry instrumentation on HotChocolate, the MongoDB driver, `HttpClient` and Redis, one request is a tree: parse, validate, execute, then spans per resolver, DataLoader batch, database command and outbound call.\n\n3. Read the shape of the waterfall.\n- One long span: a single slow MongoDB command. Take its filter and sort to `explain`.\n- A staircase of hundreds of short identical spans: N+1. A DataLoader is missing or bypassed.\n- A slow call to another service: check its own trace, the timeout and the retry policy.\n- Gaps where nothing happens: waiting for a pooled connection, thread-pool starvation, a GC pause. Check runtime metrics for that minute.\n\n4. Look at what was asked. The same operation can be cheap or huge depending on variables: `first: 500`, deep nesting, an expensive field only one client selects.\n\n5. Decide whether the request or the operation is slow by comparing with the operation's p50 and p95. Only this request: look at that tenant's data size or a one-off event (deploy, failover, cold cache). The operation in general: a design problem.\n\nExample: `GetMyBookings` took 4.2 s. The trace shows 1 `find` on `bookings` (30 ms) and 180 sequential `find` on `venues` (about 23 ms each). A new `venue` field is resolved without a DataLoader. Fix: batch it, and add a test that counts database commands for that query.\n\nThis only works if it was set up beforehand: trace context propagated across services and the bus, and sampling that always keeps slow and failed traces.",
+    "followups": [
+      "Tracing every resolver is expensive. What do you sample and what do you always keep?",
+      "How would you catch an N+1 like this before it reaches production?"
+    ],
+    "tags": ["tracing", "opentelemetry", "performance"]
+  },
+  {
+    "id": "ops-003",
+    "topic": "operations",
+    "difficulty": "core",
+    "question": "A scanner reports a vulnerability in a package you do not reference directly. What do you do?",
+    "answer": "1. Confirm and locate it.\n`dotnet list package --vulnerable --include-transitive\ndotnet nuget why src/Api/Api.csproj System.Text.Json`\nThe first lists affected packages with severity and advisory. The second prints the chain, for example `Api -> Some.Client 3.1.0 -> System.Text.Json 8.0.4`, so you know which direct dependency drags it in.\n\n2. Judge it briefly. Read the advisory: what is the impact, and is the vulnerable code reachable in your usage? This sets the urgency. It does not justify ignoring the finding; 'we never call that method' tends to stop being true.\n\n3. Prefer the natural fix: upgrade the direct dependency to a version that already references a fixed version.\n\n4. If no such version exists yet, pin the transitive package centrally in `Directory.Packages.props`:\n`<PropertyGroup>\n  <CentralPackageTransitivePinningEnabled>true</CentralPackageTransitivePinningEnabled>\n</PropertyGroup>\n<ItemGroup>\n  <!-- CVE-2024-43485: pinned until Some.Client references 8.0.5 or later. Remove then. -->\n  <PackageVersion Include=\"System.Text.Json\" Version=\"8.0.5\" />\n</ItemGroup>`\nThe pin applies to every project without a direct reference in each. The comment with the advisory and the removal condition is part of the fix.\n\n5. Regenerate the lock files and run the full test suite. The parent library now runs against a version it was not built for. Within a major version that is normally fine; across majors expect `MissingMethodException` at runtime, which only tests or a smoke deploy reveal.\n\n6. Remove the pin when upstream catches up. Open the ticket now, or the pin stays for years and later blocks an upgrade nobody connects to it.\n\nMake detection automatic: NuGet audits on restore and reports NU1901 to NU1904 by severity, so with warnings as errors a new advisory fails the build. Set `NuGetAuditMode` to `all` to include transitive packages (the default for projects targeting .NET 10).",
+    "followups": [
+      "Why is pinning a transitive package riskier across a major version?",
+      "The advisory has no fixed version yet. What are your options?"
+    ],
+    "tags": ["supply-chain", "nuget", "vulnerabilities"]
+  },
+  {
+    "id": "ops-004",
+    "topic": "operations",
+    "difficulty": "core",
+    "question": "What does a health check need to cover for a service that depends on MongoDB, Redis and a message bus, and what should not make it fail?",
+    "answer": "Two questions, two endpoints, and strict rules about what each may depend on.\n\nLiveness: is this process broken beyond recovery? Failure makes the orchestrator restart the instance. It must not check any dependency.\nReadiness: should this instance receive traffic right now? Failure takes it out of the load balancer without restarting it.\n\n`builder.Services.AddHealthChecks()\n    .AddCheck(\"self\", () => HealthCheckResult.Healthy(), tags: [\"live\"])\n    .AddCheck<MongoPingCheck>(\"mongodb\", tags: [\"ready\"])\n    .AddCheck<RedisPingCheck>(\"redis\", failureStatus: HealthStatus.Degraded, tags: [\"ready\"])\n    .AddCheck<BusCheck>(\"bus\", failureStatus: HealthStatus.Degraded, tags: [\"ready\"]);\napp.MapHealthChecks(\"/health/live\", new HealthCheckOptions { Predicate = c => c.Tags.Contains(\"live\") });\napp.MapHealthChecks(\"/health/ready\", new HealthCheckOptions { Predicate = c => c.Tags.Contains(\"ready\") });`\n\nWhy the split matters: put MongoDB into liveness and a 30-second failover makes every instance fail liveness together. The orchestrator restarts them all, and they come back with cold caches and a reconnect storm against a database that is just recovering. The check has turned a blip into an outage.\n\nClassify each dependency by what the service can still do without it:\n- MongoDB: essential. Nearly every request fails without it, so it is Unhealthy in readiness.\n- Redis as a cache: optional. The service is slower, not broken. Report Degraded (still 200, still in rotation) and alert on it.\n- Message bus: publishing can wait in the outbox, so Degraded for the API. An instance that only consumes messages may treat it as essential.\n\nWhat should not make a check fail:\n- An optional dependency being down, or a third-party API being slow.\n- One timed-out probe: require consecutive failures, and give every check a short timeout so the endpoint never hangs.\n- Anything expensive: a ping, not a real query, because probes run every few seconds on every instance.\n\nOne more trap: readiness tied to a shared dependency fails on all instances at once, and then nothing is in rotation. Decide deliberately whether that is better than serving errors.",
+    "followups": [
+      "All instances fail readiness at the same moment. What does the user see, and is that what you want?",
+      "How should an instance that only consumes messages define readiness?"
+    ],
+    "tags": ["health-checks", "readiness", "resilience"]
+  },
+  {
+    "id": "ops-005",
+    "topic": "operations",
+    "difficulty": "senior",
+    "question": "You are on call and error rates jump right after a deploy. Talk me through the first fifteen minutes.",
+    "answer": "Stop the damage first, understand it second, and keep people informed throughout.\n\nMinutes 0 to 3, confirm and scope:\n- Is it real? Check the error-rate graph against the deploy marker, not just the alert.\n- How bad? All requests or one operation, all tenants or one, only the new instances, 2% or 60%.\n- Say so: open the incident channel with one line, such as 'Error rate 14% since the 14:05 API deploy. Investigating; rollback is the default.'\n\nMinutes 3 to 6, decide on rollback, with a bias towards doing it:\n- If the timing matches the deploy and users are affected, roll back now. You do not need the root cause for that; the logs of the bad version will still be there afterwards.\n- Check the two things that make a rollback unsafe: did the release run a data migration the old code cannot read, and did it publish a schema the old version cannot serve? With additive releases (expand and contract) the answer is no and the rollback is one command. If it is yes, a feature flag or a targeted fix forward is safer.\n\nMinutes 6 to 10, verify:\n- Watch the error rate return to baseline as the old version comes back.\n- If it does not, the deploy was a coincidence. Widen the search: a dependency (MongoDB failover, Redis, the identity provider), an expired certificate or secret, a traffic spike, a separate configuration change.\n- Post an update either way.\n\nMinutes 10 to 15, diagnose calmly, with users no longer affected:\n- Group errors by operation name, exception type and client version.\n- Diff the release: code, configuration, package versions, schema.\n- Reproduce in staging before proposing a fix.\n\nAfterwards: a short written timeline, the customer impact, and the guard that would have caught it (a test, a canary stage, an earlier alert), each with an owner and without blame.\n\nWhat the interviewer listens for: you separate mitigation from diagnosis, you are not too proud to roll back, you know what makes a rollback unsafe, and you communicate before being asked.",
+    "followups": [
+      "The rollback itself fails. What now?",
+      "When is rolling forward the better choice?"
+    ],
+    "tags": ["incident-response", "rollback", "on-call"]
+  }
+]

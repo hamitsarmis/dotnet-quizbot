@@ -72,6 +72,30 @@
     "tags": ["minimal-apis", "controllers"]
   },
   {
+    "id": "web-007",
+    "topic": "aspnetcore",
+    "difficulty": "senior",
+    "question": "A service's startup class has grown to thousands of lines of registrations and middleware. How would you reduce that without a risky big-bang rewrite?",
+    "answer": "As many small moves with a safety net, not one redesign.\n\n1. Build the net first. A test that boots the real host (`WebApplicationFactory`) with `ValidateOnBuild` and `ValidateScopes` on catches a registration lost in a move. For exactness, dump the container before and after each step and diff it:\n`var lines = services.Select(d => $\"{d.ServiceType.FullName} [{d.Lifetime}] \" +\n    (d.IsKeyedService ? d.KeyedImplementationType : d.ImplementationType)?.FullName);`\nA step that only moves code must leave this list identical, including its order. (Keyed descriptors throw if you read `ImplementationType`, hence the branch.)\n\n2. Extract one cohesive area per PR into an extension method, registrations only:\n`public static IServiceCollection AddBookingModule(this IServiceCollection services, IConfiguration config) { ... }`\nso startup shrinks to `services.AddBookingModule(config).AddPaymentsModule(config);`. Start with a leaf area nothing else depends on.\n\n3. Keep the middleware pipeline in one visible place and do not reorder it. Order is behaviour: exception handling first, `UseAuthentication` before `UseAuthorization`. Twenty lines of pipeline are fine; the thousands of lines are almost always registrations.\n\n4. Watch order-sensitive registrations. The last registration of an interface wins for single resolution, `TryAdd` only registers when nothing came earlier, `IEnumerable<T>` resolves in registration order, and options `Configure` calls stack in order. Moving one block above another can change which implementation runs without any compile error.\n\n5. Only when the moves are done, make real changes (deleting dead registrations, convention-based scanning for handlers), each in its own PR.\n\nThe plan is boring on purpose: every step is reviewable in minutes and can be reverted alone.",
+    "followups": [
+      "How would you detect registrations that nothing resolves any more?",
+      "What breaks if two modules both configure the same options type?"
+    ],
+    "tags": ["startup", "refactoring", "composition-root"]
+  },
+  {
+    "id": "web-008",
+    "topic": "aspnetcore",
+    "difficulty": "core",
+    "question": "A JWT is valid but was issued for a different audience. What should the API do, and what other token checks matter?",
+    "answer": "Reject it with 401, exactly as if the signature were wrong. A token says 'issuer X lets this subject call audience Y'. If `aud` is not this API, the token was never meant for it. Accepting it enables token substitution: every app registered with the same identity provider gets tokens signed by the same keys, so a token obtained for a low-privilege API would open yours.\n\nExample: your API is `api://bookings`. A user signs in to an unrelated internal tool and receives a token with `aud: api://reports`: same issuer, valid signature, not expired. With audience validation off, that token can call `cancelBooking`.\n\nThe checks, all on by default with\n`AddJwtBearer(o => { o.Authority = \"https://login.example.com/\"; o.Audience = \"api://bookings\"; })`:\n- Signature, against the issuer's published keys (selected by `kid`, refreshed on rotation).\n- Algorithm: only the expected asymmetric one, never `none`.\n- Issuer: exact match; for a multi-tenant provider also the tenant.\n- Audience.\n- Lifetime: `exp` and `nbf` with a small clock skew. The .NET default is 5 minutes; tighten it for short-lived tokens.\n- Token type: an access token, not an ID token.\n\nOnly then does authorization start: scopes or roles decide between 403 and allowed, and entity-level checks still run in the handlers.\n\nThe warning sign in a review is `ValidateAudience = false` or `ValidateIssuer = false` in `TokenValidationParameters`, usually with a comment like 'temporary, for the test environment'.",
+    "followups": [
+      "401 or 403: which one for a wrong audience, and which for a missing scope?",
+      "Why is an ID token the wrong thing to send to an API?"
+    ],
+    "tags": ["jwt", "audience", "authentication"]
+  },
+  {
     "id": "data-001",
     "topic": "data",
     "difficulty": "core",
